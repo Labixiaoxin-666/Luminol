@@ -89,8 +89,10 @@ MSG_UDP_CLOSE   = 0x0012
 MSG_UDP_ACK     = 0x8010
 MSG_UDP_RECV    = 0x8011
 MSG_ZC_TX       = 0x0030
+MSG_SEND_PHYS   = 0x0031
 MSG_C3_EXEC_REQ = 0x0032
 MSG_ZC_RX       = 0x8030
+MSG_SEND_PHYS_D = 0x8031
 MSG_C3_EXEC_OUT = 0x8032
 MSG_C3_EXEC_DON = 0x8033
 ZC_PROTO_TCP    = 1
@@ -178,6 +180,7 @@ def run_ssh_with_qemu_bridge(
     stdin_bytes: bytes | None = None,
     cid: int = 0,
     timeout_s: float = 25.0,
+    tx_capture: list[tuple[int, int, bytes]] | None = None,
 ) -> tuple[int, bytes, bytes]:
     """Run direct-wire v2.0 Python client (`S5WireClient`) over loopback TCP bridged into QEMU 0x87A00000 SHM!"""
     (void_env := ssh_env)
@@ -244,6 +247,8 @@ def run_ssh_with_qemu_bridge(
                 pump_tick_fn()
                 # 3. Drain QEMU TX ring -> send back to S5WireClient!
                 for mtype, hnd, pay in shm_pop_tx(g):
+                    if tx_capture is not None:
+                        tx_capture.append((mtype, hnd, pay))
                     if mtype == MSG_SEND_DATA and hnd == cid and cli is not None:
                         cli.sendall(pay)
                     elif mtype == MSG_CLOSE_CONN and hnd == cid and cli is not None:
@@ -261,7 +266,9 @@ def run_ssh_with_qemu_bridge(
             closed_sent = True
         for _ in range(4):
             pump_tick_fn()
-            shm_pop_tx(g)
+            for mtype, hnd, pay in shm_pop_tx(g):
+                if tx_capture is not None:
+                    tx_capture.append((mtype, hnd, pay))
         th.join(timeout=5.0)
     finally:
         if cli is not None:
@@ -925,14 +932,67 @@ def main() -> None:
             assert r_hwd2 == 0, f"hwwp_del after dual-alias check failed: {r_hwd2}"
             print("[PASS] QEMU Test 4G (Self-Unload Guard + 3-Core CP14 hwwp End-to-End): redline/MMIO/self blocked, DABT handler + forward + Bank-0 dual-alias verified (0x11223344->0xCAFEBABE), VBAR restored!")
 
-            # 9) Hidden Wi-Fi bench service toggle via SSH (`bench on` / `bench status` / `bench off`)
-            r_bon2, o_bon2, e_bon2 = run_ssh_with_qemu_bridge(g, pump_tick, ["bench on"], ssh_env, cid=2)
-            assert r_bon2 == 0 and b"OK" in o_bon2, f"bench on: {r_bon2} {o_bon2!r} {e_bon2!r}"
+            # 9) Wi-Fi :2224 bench server inside netssh.s5p (toggle + live binary S5BM/S5BR ZC RX & Plan B SEND_PHYS TX)
+            bench_tx_log: list[tuple[int, int, bytes]] = []
+            r_bon2, o_bon2, e_bon2 = run_ssh_with_qemu_bridge(g, pump_tick, ["bench on"], ssh_env, cid=2, tx_capture=bench_tx_log)
+            assert r_bon2 == 0 and b"OK bench enabled (port 2224)" in o_bon2, f"bench on: {r_bon2} {o_bon2!r} {e_bon2!r}"
+            listen_2224 = [hnd for mtype, hnd, pay in bench_tx_log
+                           if mtype == MSG_LISTEN_REQ and len(pay) >= 2 and struct.unpack("<H", pay[:2])[0] == 2224]
+            assert len(listen_2224) == 1, f"Expected LISTEN_REQ(port=2224), got {bench_tx_log!r}"
+            bench_lid = listen_2224[0]
+
             r_bst2, o_bst2, _ = run_ssh_with_qemu_bridge(g, pump_tick, ["bench status"], ssh_env, cid=3)
-            assert r_bst2 == 0 and (b"ON" in o_bst2 or b"enabled=1" in o_bst2 or b"2224" in o_bst2), f"bench status: {r_bst2} {o_bst2!r}"
-            r_boff2, o_boff2, e_boff2 = run_ssh_with_qemu_bridge(g, pump_tick, ["bench off"], ssh_env, cid=0)
-            assert r_boff2 == 0 and b"OK" in o_boff2, f"bench off: {r_boff2} {o_boff2!r} {e_boff2!r}"
-            print("[PASS] QEMU Test 4F (PB3 Firewall + Hot-Run / Mod Push / Unload / c3_sh / bench) ALL PASS!")
+            assert r_bst2 == 0 and b"bench: on (port 2224)" in o_bst2, f"bench status: {r_bst2} {o_bst2!r}"
+
+            # Exercise binary :2224 RX (4,096 B over 2x 2,048 B ZC RX slots) -> S5BR response
+            bench_cid = 5
+            shm_push_rx(g, MSG_ACCEPT_EV, bench_cid, struct.pack("<IIHH", bench_lid, 0x0A01A8C0, 51234, 0))
+            shm_push_rx(g, MSG_RECV_DATA, bench_cid, struct.pack("<IBBHI", 0x4D423553, 1, 0, 0, 4096))
+            ZC_RX_OWNER_OFF_B = 208
+            for sl in (0, 1):
+                g.wmem(VA_SHM + ZC_RX_OWNER_OFF_B + sl, b"\x02")
+                shm_push_rx(g, MSG_ZC_RX, bench_cid, struct.pack("<HHBBHII", sl, 2048, ZC_PROTO_TCP, 0, 0, 0, 0))
+            pump_tick()
+            assert g.rmem(VA_SHM + ZC_RX_OWNER_OFF_B, 2) == b"\x00\x00", "Bench ZC RX slots not released!"
+            rx_frames = shm_pop_tx(g)
+            brsp_list = [pay for mtype, hnd, pay in rx_frames if mtype == MSG_SEND_DATA and hnd == bench_cid and len(pay) == 16]
+            assert len(brsp_list) == 1, f"Expected S5BR response, got {rx_frames!r}"
+            b_magic, b_done, _b_ms, b_pkts = struct.unpack("<IIII", brsp_list[0])
+            assert b_magic == 0x52423553 and b_done == 4096 and b_pkts == 2, f"Bad S5BR: {b_magic:#x} {b_done} {b_pkts}"
+
+            # Exercise binary :2224 TX (4,096 B via Plan B SEND_PHYS -> SEND_PHYS_DONE or Plan A ZC TX fallback)
+            shm_push_rx(g, MSG_RECV_DATA, bench_cid, struct.pack("<IBBHI", 0x4D423553, 2, 0, 0, 4096))
+            pump_tick()
+            tx_bytes = 0
+            tx_closed = False
+            for _ in range(4):
+                tx_frames = shm_pop_tx(g)
+                for mtype, hnd, pay in tx_frames:
+                    if mtype == MSG_SEND_PHYS and hnd == bench_cid and len(pay) >= 24:
+                        _pa, plen, ptok = struct.unpack("<III", pay[:12])
+                        tx_bytes += plen
+                        shm_push_rx(g, MSG_SEND_PHYS_D, bench_cid, struct.pack("<IiBBBB", ptok, plen, ZC_PROTO_TCP, 0, 0, 0))
+                    elif mtype == MSG_ZC_TX and hnd == bench_cid and len(pay) >= 16:
+                        sid, dlen = struct.unpack("<HH", pay[:4])
+                        tx_bytes += dlen
+                        g.wmem(VA_SHM + 144 + sid, b"\x00")
+                    elif mtype == MSG_CLOSE_CONN and hnd == bench_cid:
+                        tx_closed = True
+                if tx_bytes >= 4096 and tx_closed:
+                    break
+                pump_tick()
+            assert tx_bytes == 4096 and tx_closed, f"Bench TX mismatch: bytes={tx_bytes} closed={tx_closed}"
+
+            # Verify bench status reports measured KiB/s and bench off emits MSG_LISTEN_CLS
+            r_bst3, o_bst3, _ = run_ssh_with_qemu_bridge(g, pump_tick, ["bench status"], ssh_env, cid=3)
+            assert r_bst3 == 0 and b"rx=" in o_bst3 and b"tx=" in o_bst3, f"bench status stats missing: {o_bst3!r}"
+
+            bench_off_log: list[tuple[int, int, bytes]] = []
+            r_boff2, o_boff2, e_boff2 = run_ssh_with_qemu_bridge(g, pump_tick, ["bench off"], ssh_env, cid=0, tx_capture=bench_off_log)
+            assert r_boff2 == 0 and b"OK bench disabled" in o_boff2, f"bench off: {r_boff2} {o_boff2!r} {e_boff2!r}"
+            assert any(mtype == MSG_LISTEN_CLS and hnd == bench_lid for mtype, hnd, _ in bench_off_log), \
+                f"Expected MSG_LISTEN_CLS(lid={bench_lid}), got {bench_off_log!r}"
+            print("[PASS] QEMU Test 4F (PB3 Firewall + Hot-Run / Mod Push / Unload / c3_sh / :2224 bench ZC RX+TX) ALL PASS!")
 
             # ------------------------------------------------------------------
             # Test 5: Real ssh.exe `reboot` -> Safe KV Flush + ICC Disable + Warm Flag Clear + 0x06878F74!

@@ -5480,54 +5480,11 @@ static void test_wifi_ui_osk_and_bench(void) {
     assert(si.sta_state == S5_NET_STA_CONNECTED && si.sta_band == 5u && si.sta_rssi == -52);
     assert(strcmp(si.sta_ssid, "Home_5G") == 0);
 
-    /* 4. Built-in Benchmark Server (port 2224): PC->Cam ZC RX & Cam->PC ZC TX */
-    assert(s5_wifi_ui_set_bench_enabled(1) == 0);
-    assert(mock_shm_pop_tx_frame(s_mock_net_shm, &fh, pay, sizeof(pay)) == 1);
-    assert(fh.type == S5_NET_MSG_LISTEN_REQ);
-    S5NetListenReq lreq;
-    memcpy(&lreq, pay, sizeof(lreq));
-    assert(lreq.port == S5_WIFI_BENCH_PORT);
-    int32_t bench_lid = fh.handle;
-
-    /* Accept connection cid=0 and send RX benchmark request (4096 B) + 2 x 2048 B ZC RX slots */
-    S5NetAcceptEv aev = { bench_lid, 0x0A01A8C0u, 51234u, 0u };
-    mock_shm_push_rx_frame(s_mock_net_shm, S5_NET_MSG_ACCEPT_EV, 0, &aev, (uint16_t)sizeof(aev));
-    S5WifiBenchReq breq = { S5_WIFI_BENCH_REQ_MAGIC, S5_WIFI_BENCH_MODE_RX, 0u, 0u, 4096u };
-    mock_shm_push_rx_frame(s_mock_net_shm, S5_NET_MSG_RECV_DATA, 0, &breq, (uint16_t)sizeof(breq));
-    for (uint16_t sl = 0u; sl < 2u; ++sl) {
-        hdr->zc_rx_owner[sl] = S5_NET_ZC_INFLIGHT;
-        S5NetZcDesc zd = { sl, 2048u, S5_NET_ZC_PROTO_TCP, 0u, 0u, 0u, 0u };
-        mock_shm_push_rx_frame(s_mock_net_shm, S5_NET_MSG_ZC_RX, 0, &zd, (uint16_t)sizeof(zd));
-    }
-    assert(s5_net_poll() > 0);
-    assert(hdr->zc_rx_owner[0] == S5_NET_ZC_FREE && hdr->zc_rx_owner[1] == S5_NET_ZC_FREE);
-    assert(mock_shm_pop_tx_frame(s_mock_net_shm, &fh, pay, sizeof(pay)) == 1);
-    assert(fh.type == S5_NET_MSG_SEND_DATA && fh.len == sizeof(S5WifiBenchResp));
-    S5WifiBenchResp brsp;
-    memcpy(&brsp, pay, sizeof(brsp));
-    assert(brsp.magic == S5_WIFI_BENCH_RSP_MAGIC && brsp.bytes_done == 4096u && brsp.zc_pkts == 2u);
-    assert(s5_wifi_ui_get_last_rx_kibs() > 0u);
-
-    /* TX benchmark request (4096 B Cam -> PC via ZC TX) */
-    S5WifiBenchReq treq = { S5_WIFI_BENCH_REQ_MAGIC, S5_WIFI_BENCH_MODE_TX, 0u, 0u, 4096u };
-    mock_shm_push_rx_frame(s_mock_net_shm, S5_NET_MSG_RECV_DATA, 0, &treq, (uint16_t)sizeof(treq));
-    assert(s5_net_poll() > 0);
-    uint32_t tx_total = 0u;
-    while (mock_shm_pop_tx_frame(s_mock_net_shm, &fh, pay, sizeof(pay))) {
-        if (fh.type == S5_NET_MSG_ZC_TX && fh.len >= sizeof(S5NetZcDesc)) {
-            S5NetZcDesc zd;
-            memcpy(&zd, pay, sizeof(zd));
-            tx_total += zd.len;
-            hdr->zc_tx_owner[zd.slot_id] = S5_NET_ZC_FREE;
-        }
-    }
-    assert(tx_total == 4096u && s5_wifi_ui_get_last_tx_kibs() > 0u);
-
-    /* Delete profile & verify decoupled Wi-Fi switch state (switch ON stays ON with 0 saved APs) */
+    /* 4. Delete profile & verify decoupled Wi-Fi switch state (switch ON stays ON with 0 saved APs).
+     * Note: :2224 throughput benchmark server now lives in netssh.s5p and is tested end-to-end in test_netssh_qemu.py. */
     assert(s5_wifi_ui_delete_profile("Cafe_2G") == 0);
     assert(s5_wifi_ui_delete_profile("Home_5G") == 0);
     assert(s5_wifi_ui_saved_count() == 0u && s5_wifi_ui_find_profile("Cafe_2G") < 0);
-    assert(s5_wifi_ui_set_bench_enabled(0) == 0);
     assert(s5_wifi_ui_set_enabled(0) == S5_NET_OK);
     assert(s5_wifi_ui_is_enabled() == 0 && s5_net_is_enabled() == 0);
 

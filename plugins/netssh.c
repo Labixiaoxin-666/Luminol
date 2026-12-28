@@ -402,6 +402,7 @@ static void sshc_teardown_active(int release_net) {
         (void)s_sched->set_timer_enabled(s_timer_h, 0);
 
     sshc_stop_listener();
+    s5_ssh_bench_stop(&s_api);
     if (release_net) {
         int disarmed = s5_ssh_hwwp_disarm_all(&s_api, 1);
         if (!disarmed) {
@@ -465,6 +466,8 @@ static void sshc_teardown_active(int release_net) {
         } else if (!release_net) {
             s_net_held = 0u;
         }
+        if (!s_api.net_is_enabled || !s_api.net_is_enabled())
+            s5_ssh_bench_reclaim_phys(&s_api);
     }
     sshc_sync_diag();
 }
@@ -877,6 +880,7 @@ static int netssh_on_register(const S5PluginCtx *ctx) {
     s_sync_acc_ms      = 0u;
     s_cfg_pass[0]      = '\0';
     ssh_memset(&s_hwwp_ctl, 0u, (uint32_t)sizeof(s_hwwp_ctl));
+    s5_ssh_bench_init();
     ssh_memset(&g_netssh_diag, 0u, (uint32_t)sizeof(g_netssh_diag));
     sshc_reset_ring_counters();
 
@@ -988,6 +992,7 @@ static void netssh_on_deinit(const S5PluginCtx *ctx, s5_deinit_reason_t reason) 
         __atomic_store_n(&s_reboot_requested, 0u, __ATOMIC_RELEASE);
         sshc_dmb();
         s5_ssh_hwwp_poweroff();
+        s5_ssh_bench_poweroff();
         if (rt)
             s5_ssh_debug_cleanup_ex(&s_api, 1);
         s5_ssh_hr_poweroff_reset();

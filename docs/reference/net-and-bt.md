@@ -108,8 +108,8 @@ flowchart LR
   - 8 字节二进制帧头 `<HBBI`：`[2B LE magic 0x3553][1B type][1B flags][4B LE len][payload]`（单帧载荷上限 `4,088 B`），支持 `S5_FRM_AUTH (0x01)`、`S5_FRM_EXEC (0x02)`、`S5_FRM_DATA (0x03)`、`S5_FRM_STDERR (0x04)`、`S5_FRM_EOF (0x05)`、`S5_FRM_EXIT (0x06)`、`S5_FRM_ERR (0x07)`。
   - **认证与全局跨会话退避防爆破**：口令校验使用恒定时间 `ssh_ct_eq()`；`auth_fails` 与 `auth_lockout_until_ms`（基于 RTOS 1 ms 单调时钟 `0x08AB6394`）驻留在全局 `SshServer` 结构体上，跨连接累积计数（连续 5 次失败全服锁定 30s，10 次及以上锁定 120s），连接成功认证即清零；`A:\SSH.CFG`（缺失时自动回退 `B:\SSH.CFG`）支持 512 B 注释/配置读取；支持未认证握手 5s / 空闲 300s 自动超时，并在会话中断/插件卸载时清理 `cmd_mode` 防止误触发挂起重启。
   - 严格限定在相机独立热点或受信局域网内使用，搭配 PC 端 CLI [tools/s5_ssh_dev.py](../../tools/s5_ssh_dev.py) 完成全部交互。
-- **可扩展相机调试指令集（`s5_ssh_cmds.h` / `s5_ssh_debug.h` / `s5_ssh_hotrun.h`，内置于 Core `S5_DK.BIN` 堆按需激活，0 B 占用 NAND 底包）**：
-  - **系统、网络与文件**：`status`、`reboot`、`get_file`、`send_file`、`rm`（严格 8.3 删除 SD 文件）、`stat`（检查文件/目录及 64-bit 大小）、`crc32`（流式计算 SD 文件 CRC32 + 精确字节数）、`udp_echo <port|off|status>`（Plan A 零拷贝 UDP 回显压测）、`bench <on|off|status>`（启停 `:2224` Wi-Fi 吞吐基准服务）。
+- **可扩展相机调试指令集（`s5_ssh_cmds.h` / `s5_ssh_debug.h` / `s5_ssh_hwwp.h` / `s5_ssh_bench.h` / `s5_ssh_hotrun.h`，随 `netssh.s5p` 插件按需加载，0 B 占用 Core 与 NAND 底包）**：
+  - **系统、网络与文件**：`status`、`reboot`、`get_file`、`send_file`、`rm`（严格 8.3 删除 SD 文件）、`stat`（检查文件/目录及 64-bit 大小）、`crc32`（流式计算 SD 文件 CRC32 + 精确字节数）、`udp_echo <port|off|status>`（Plan A 零拷贝 UDP 回显压测）、`bench <on|off|status>`（启停内置于 `netssh.s5p` 的 `:2224` Wi-Fi 吞吐基准服务，已从 Core `s5_wifi_ui.c` 迁出，支持 Plan B `SEND_PHYS` / Plan A 零拷贝 TX/RX 与 PING）。
   - **零重启热运行与在线模块管理（`s5_ssh_hotrun.h` + `S5SysSvc v3` + `S5NetSvc v2`）**：
     - `c3_sh <cmd>`（别名 `c3`）：经 `S5_NET_MSG_C3_EXEC_REQ/ABORT/OUT/DONE`（`0x0032/0x0033/0x8032/0x8033`）在 CPU3 Linux `s5netd` 上单槽执行 `/bin/bash -c`（15 s 超时自动 `SIGKILL` 返回 `124`，全 FD `O_CLOEXEC` + `execve` 前关闭 `3..63`），实时流式回传 stdout/stderr 与退出码。
     - `mod_list` / `mod_unload <name>` / `mod_reload <name>` / `mod_push <name>`：基于 `S5SysSvc v3`（`plugin_hot_load / plugin_unload / plugin_get_ledger`）零重启热管理任意 RTOS `.s5p` 插件（推迟至 `s5_net_poll()` 外部执行避免 `poll_busy` 自等）。

@@ -1217,23 +1217,42 @@ static void cmd_handle_ui(const S5CoreApi *api, SshServer *srv, const char *arg,
     }
 }
 
+#include "s5_ssh_bench.h"
+
 __attribute__((noinline))
 static void cmd_handle_bench(const S5CoreApi *api, SshServer *srv, const char *arg, int from_shell) {
-    if (!api || !api->net_bench_set_enabled || !api->net_bench_is_enabled) {
-        ssh_send_chan_str(srv, "ERR bench control requires newer S5_DK.BIN\n", 1);
+    if (!api) {
+        ssh_send_chan_str(srv, "ERR bench unavailable\n", 1);
         cmd_finish(srv, from_shell, 1u);
         return;
     }
     char sub[16];
     const char *ap = arg;
     if (!cmd_next_tok(&ap, sub, sizeof(sub)) || cmd_streq(sub, "status")) {
-        int on = api->net_bench_is_enabled();
-        ssh_send_chan_str(srv, on ? "bench: on (port 2224)\n" : "bench: off\n", 0);
+        if (s5_ssh_bench_is_enabled()) {
+            ssh_bench_lock(api);
+            uint32_t rx_k = s_bench.last_rx_kibs;
+            uint32_t tx_k = s_bench.last_tx_kibs;
+            ssh_bench_unlock();
+            uint32_t p = 0u;
+            sb_str(s_cmd_out, &p, sizeof(s_cmd_out), "bench: on (port 2224)");
+            if (rx_k > 0u || tx_k > 0u) {
+                sb_str(s_cmd_out, &p, sizeof(s_cmd_out), " rx=");
+                sb_u32(s_cmd_out, &p, sizeof(s_cmd_out), rx_k);
+                sb_str(s_cmd_out, &p, sizeof(s_cmd_out), " tx=");
+                sb_u32(s_cmd_out, &p, sizeof(s_cmd_out), tx_k);
+                sb_str(s_cmd_out, &p, sizeof(s_cmd_out), " KiB/s");
+            }
+            sb_ch(s_cmd_out, &p, sizeof(s_cmd_out), '\n');
+            ssh_send_chan_str(srv, s_cmd_out, 0);
+        } else {
+            ssh_send_chan_str(srv, "bench: off\n", 0);
+        }
         cmd_finish(srv, from_shell, 0u);
         return;
     }
     if (cmd_streq(sub, "on") || cmd_streq(sub, "1")) {
-        int rc = api->net_bench_set_enabled(1);
+        int rc = s5_ssh_bench_set_enabled(api, 1);
         if (rc == 0) {
             ssh_send_chan_str(srv, "OK bench enabled (port 2224)\n", 0);
             cmd_finish(srv, from_shell, 0u);
@@ -1247,7 +1266,7 @@ static void cmd_handle_bench(const S5CoreApi *api, SshServer *srv, const char *a
             cmd_finish(srv, from_shell, 1u);
         }
     } else if (cmd_streq(sub, "off") || cmd_streq(sub, "0")) {
-        (void)api->net_bench_set_enabled(0);
+        (void)s5_ssh_bench_set_enabled(api, 0);
         ssh_send_chan_str(srv, "OK bench disabled\n", 0);
         cmd_finish(srv, from_shell, 0u);
     } else {
