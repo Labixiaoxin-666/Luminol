@@ -13,7 +13,6 @@
 #include "s5_plugin_abi.h"
 #include "s5_ui_abi.h"
 #include "s5_wifi_ui.h"
-#include "s5_ssh_core.h"
 #include "s5_devlink.h"
 #include "s5_sched_abi.h"
 #include "s5_ble_bus_abi.h"
@@ -4259,6 +4258,7 @@ int32_t s5_plugin_find_owner_by_pc(uintptr_t pc) {
 
 static void sched_test_job(void *ctx) {
     assert(s5_sched_is_busy() == 1);
+    assert(s5_sched_is_owner_busy(3) == 1 && s5_sched_is_owner_busy(4) == 0);
     SchedJobArg *arg = (SchedJobArg *)ctx;
     if (arg->st->n < 8) arg->st->order[arg->st->n++] = arg->id;
 }
@@ -4266,6 +4266,7 @@ static void sched_test_job(void *ctx) {
 static void sched_test_timer(void *ctx, uint32_t now_ms) {
     (void)now_ms;
     assert(s5_sched_is_busy() == 1);
+    assert(s5_sched_is_owner_busy(3) == 1 && s5_sched_is_owner_busy(4) == 0);
     SchedTestCtx *st = (SchedTestCtx *)ctx;
     st->timer_hits++;
 }
@@ -4327,6 +4328,7 @@ static void test_sched_and_sync(void) {
     s5_sched_get_stats(&st);
     assert(st.active_timers == 0u && st.pending_jobs == 0u && st.jobs_run == 2u && st.timers_fired == 1u);
     assert(s5_sched_is_busy() == 0);
+    assert(s5_sched_is_owner_busy(3) == 0 && s5_sched_is_owner_busy(4) == 0);
 
     /* P1-1: Runtime PC-first owner resolution when s_loading_owner == -1 (prevents orphan-timer UAF) */
     s5_sched_set_loading_owner(-1);
@@ -5544,16 +5546,22 @@ static void test_wifi_ui_osk_and_bench(void) {
     assert(s5_wifi_ui_set_enabled(0) == S5_NET_OK);
     assert(s5_wifi_ui_is_enabled() == 0 && s5_net_is_enabled() == 0);
 
-    /* Core built-in Debug SSH (Network -> Debug SSH): MUST default OFF (0 overhead),
-     * acquire s5_net ref when ON, release & free heap when OFF, and persist in KV. */
-    assert(s5_ssh_core_is_enabled() == 0);
-    assert(s5_ssh_core_get_port() == 2222);
-    assert(s5_ssh_core_set_enabled(1) == S5_NET_OK);
-    assert(s5_ssh_core_is_enabled() == 1 && s5_net_is_enabled() == 1);
-    assert(s5_ssh_core_set_port(2223) == S5_OK && s5_ssh_core_get_port() == 2223);
-    assert(s5_ssh_core_set_enabled(0) == S5_NET_OK);
-    assert(s5_ssh_core_is_enabled() == 0 && s5_net_is_enabled() == 0);
-    assert(s5_ssh_core_set_port(2222) == S5_OK);
+    /* Verify S5SysSvc v5 bridge helpers (used by netssh.s5p): ring log read/clear
+     * and Core hardware pairing key auth + epoch tracking. */
+    s5_log_set_enabled(1);
+    s5_log_clear();
+    s5_log_str("netssh_v5_ping\n");
+    char lbuf[64];
+    uint32_t lseq = 0u;
+    uint32_t lgot = s5_log_read_linear(lbuf, (uint32_t)sizeof(lbuf) - 1u, &lseq);
+    assert(lgot > 0u && lseq > 0u);
+    lbuf[lgot] = '\0';
+    assert(strstr(lbuf, "netssh_v5_ping") != 0);
+    s5_log_clear();
+    s5_log_set_enabled(0);
+    assert(s5_auth_verify_secret("custompw", 8u, "custompw", 0) == S5_AUTH_OK);
+    assert(s5_auth_verify_secret("wrongpw!", 8u, "custompw", 0) == S5_AUTH_ERR_DENIED);
+    assert(s5_auth_verify_secret("custompw", 8u, "custompw", 0) == S5_AUTH_OK);
 
     s5_ui_shutdown();
     s5_net_shutdown();
@@ -6942,9 +6950,32 @@ static void test_pwr_core_api(void) {
 
     /* Invalid mode, unknown flag bits, & null state rejected */
     assert(s5_pwr_sleep(99u, 0u) == S5_PWR_ERR_INVAL);
-    assert(s5_pwr_sleep(1u, 0u) == S5_PWR_ERR_INVAL);
+    assert(s5_pwr_sleep(3u, 0u) == S5_PWR_ERR_INVAL);
     assert(s5_pwr_sleep(S5_PWR_MODE_STANDBY, (1u << 2)) == S5_PWR_ERR_INVAL);
     assert(s5_pwr_get_state(0) == S5_PWR_ERR_INVAL);
+
+    /* True sleep modes: S5_PWR_MODE_SLEEP_IMM (1) & S5_PWR_MODE_SLEEP_5S (2) */
+    s5_var_eco_state_mock[0] = 1u;
+    s5_var_phys_pwr_sw_mock = 0u;
+    assert(s5_pwr_sleep(S5_PWR_MODE_SLEEP_IMM, 0u) == S5_PWR_ERR_POFF);
+    assert(s5_pwr_sleep(S5_PWR_MODE_SLEEP_5S, 0u) == S5_PWR_ERR_POFF);
+    s5_var_phys_pwr_sw_mock = 1u;
+    s5_var_eco_state_mock[0] = 5u;
+    assert(s5_pwr_sleep(S5_PWR_MODE_SLEEP_IMM, 0u) == S5_PWR_ERR_ALREADY);
+    assert(s5_pwr_sleep(S5_PWR_MODE_SLEEP_5S, 0u) == S5_PWR_ERR_ALREADY);
+    s5_var_eco_state_mock[0] = 4u; /* DELAY_5S: 5S returns ALREADY, IMM upgrades cleanly */
+    assert(s5_pwr_sleep(S5_PWR_MODE_SLEEP_5S, 0u) == S5_PWR_ERR_ALREADY);
+    assert(s5_pwr_sleep(S5_PWR_MODE_SLEEP_IMM, 0u) == S5_PWR_OK && v_eco_ps_lvf_cnt == 1u);
+    s5_var_eco_state_mock[0] = 1u;
+    v_eco_busy_ret = 1u;
+    assert(s5_pwr_sleep(S5_PWR_MODE_SLEEP_IMM, 0u) == S5_PWR_ERR_BUSY);
+    v_eco_busy_ret = 0u;
+    v_eco_can_sleep_ret = 0u;
+    assert(s5_pwr_sleep(S5_PWR_MODE_SLEEP_5S, 0u) == S5_PWR_ERR_BLOCKED);
+    v_eco_can_sleep_ret = 9u;
+    assert(s5_pwr_sleep(S5_PWR_MODE_SLEEP_5S, 0u) == S5_PWR_OK && v_eco_key_sleep_cnt == 1u);
+    v_eco_ps_lvf_cnt = v_eco_key_sleep_cnt = 0u;
+    s5_var_eco_state_mock[0] = 1u;
 
     S5PwrState st;
     assert(s5_pwr_get_state(&st) == S5_PWR_OK);

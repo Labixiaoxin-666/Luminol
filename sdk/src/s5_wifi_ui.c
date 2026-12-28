@@ -11,7 +11,6 @@
  */
 #include "s5_wifi_ui.h"
 #include "s5_auth.h"
-#include "s5_ssh_core.h"
 #include "s5_ui_abi.h"
 #include "s5_kv_abi.h"
 #include "s5_heap_abi.h"
@@ -1888,15 +1887,11 @@ void s5_wifi_ui_register_ui(void) {
     }
 
     /* Note: Built-in Throughput Benchmark server (:2224) is retained in the backend
-     * and controlled via SSH (`bench on|off|status` / `wifi_bench.py --ssh-auto`),
+     * and controlled via netssh.s5p (`bench on|off|status` / `wifi_bench.py --ssh-auto`),
      * intentionally hidden from the user-facing camera menu. */
-
-    /* L2 Tab 4: Wireless Debug SSH (S5Wire v2.0, default OFF -> strict 0 overhead) */
-    s5_ssh_core_register_ui(l1_net);
 }
 
 void s5_wifi_ui_on_poll_tick(uint32_t elapsed_ms) {
-    s5_ssh_core_on_poll_tick(elapsed_ms);
     if (__sync_lock_test_and_set(&s_wifi_poll_busy, 1u) != 0u) return;
     S5WifiUiCtx *w = wctx_acquire();
     if (!w) {
@@ -2061,7 +2056,6 @@ void s5_wifi_ui_on_poll_tick(uint32_t elapsed_ms) {
 void s5_wifi_ui_shutdown(void) {
     __atomic_store_n(&s_wifi_shutting_down, 1u, __ATOMIC_RELEASE);
     wifi_dmb();
-    s5_ssh_core_shutdown();
     s5_net_set_wifi_scan_cb(0, 0);
     s_l2_wifi_pg  = S5_UI_INVALID_HANDLE;
     s_l2_saved_pg = S5_UI_INVALID_HANDLE;
@@ -2132,7 +2126,6 @@ void s5_wifi_ui_shutdown_poweroff(void) {
     /* Pure-RAM dram_sleep path: zero FS, zero mutex, zero heap_free */
     __atomic_store_n(&s_wifi_shutting_down, 1u, __ATOMIC_RELEASE);
     wifi_dmb();
-    s5_ssh_core_shutdown_poweroff();
     s5_net_set_wifi_scan_cb(0, 0);
     s_l2_wifi_pg  = S5_UI_INVALID_HANDLE;
     s_l2_saved_pg = S5_UI_INVALID_HANDLE;

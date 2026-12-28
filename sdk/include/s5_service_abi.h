@@ -71,6 +71,12 @@ typedef struct {
     int      (*pwr_wake_standby)(void);
     void     (*pwr_keep_awake)(int preserve_standby);
     int      (*pwr_get_state)(S5PwrState *out_state);
+    /* v5 extensions (ring-log inspection + Core hardware pairing key auth verification) */
+    uint32_t (*log_read_linear)(char *dst, uint32_t cap, uint32_t *out_seq);
+    void     (*log_clear)(void);
+    int      (*auth_verify_secret)(const char *input, uint32_t len,
+                                   const char *custom_secret, uint32_t *out_retry_sec);
+    uint32_t (*auth_get_epoch)(void);
 } S5SysSvc;
 
 /* --- 2. Unified Cooperative Scheduler & Deferred Work --- */
